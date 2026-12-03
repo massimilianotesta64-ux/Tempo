@@ -1361,6 +1361,8 @@ $('#view').addEventListener('click', e => {
 /* ---------------- Player engine ---------------- */
 const audio = $('#audio');
 let localURL = null, errorRun = 0, pendingSeek = null, loadedId = null;
+// true while the listener wants music playing; used to resume after another app interrupts
+let wantPlaying = false;
 
 function shuffleArr(a) { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
 function playList(tracks, start = 0, from = '', shuffle = null) {
@@ -1378,6 +1380,7 @@ function addToQueue(t) { if (S.qi < 0) return playList([t], 0, ''); S.queue.push
 
 async function loadTrack(autoplay, at = 0) {
   const t = cur(); if (!t) return;
+  wantPlaying = !!autoplay;
   if (localURL) { URL.revokeObjectURL(localURL); localURL = null; }
   try {
     if (isRadio(t)) {
@@ -1403,23 +1406,23 @@ async function loadTrack(autoplay, at = 0) {
 }
 function skipAfterError() {
   errorRun++;
-  if (errorRun > 4) { errorRun = 0; toast(T('several_failed')); return; }
+  if (errorRun > 4) { errorRun = 0; wantPlaying = false; toast(T('several_failed')); return; }
   setTimeout(() => next(true), 700);
 }
 function addHistory(t) { S.history = [slim(t), ...S.history.filter(x => x.id !== t.id)].slice(0, 40); save.history(); }
 function togglePlay() {
   if (!cur()) return;
   if (!audio.src || loadedId !== cur().id) return loadTrack(true, pendingSeek || 0);
-  if (audio.paused) { if (isRadio(cur())) return loadTrack(true); audio.play().catch(() => {}); } else audio.pause();
+  if (audio.paused) { wantPlaying = true; if (isRadio(cur())) return loadTrack(true); audio.play().catch(() => {}); } else { wantPlaying = false; audio.pause(); }
 }
 async function next(auto = false) {
   if (!S.queue.length) return;
-  if (auto && isRadio(cur())) { if (++errorRun <= 2) { setTimeout(() => loadTrack(true), 1200); } else { errorRun = 0; toast(T('stopped_broadcasting')); updatePlayState(); } return; }
+  if (auto && isRadio(cur())) { if (++errorRun <= 2) { setTimeout(() => loadTrack(true), 1200); } else { errorRun = 0; wantPlaying = false; toast(T('stopped_broadcasting')); updatePlayState(); } return; }
   if (auto && S.repeat === 'one') { audio.currentTime = 0; audio.play().catch(() => {}); return; }
   if (S.qi + 1 < S.queue.length) { S.qi++; return loadTrack(true); }
   if (S.repeat === 'all') { S.qi = 0; return loadTrack(true); }
   if (auto && S.settings.autoplay && await extendQueue()) { S.qi++; return loadTrack(true); }
-  if (!auto) { S.qi = 0; loadTrack(false); } else { audio.pause(); audio.currentTime = 0; updatePlayState(); }
+  if (!auto) { S.qi = 0; loadTrack(false); } else { wantPlaying = false; audio.pause(); audio.currentTime = 0; updatePlayState(); }
 }
 function prev() {
   if (isRadio(cur())) { if (S.qi > 0) { S.qi--; loadTrack(true); } return; }
@@ -1461,11 +1464,11 @@ audio.addEventListener('loadedmetadata', () => {
   const t = cur(); if (t && !t.duration && isFinite(audio.duration)) t.duration = audio.duration;
   updateTime();
 });
-audio.addEventListener('playing', () => { errorRun = 0; updatePlayState(); });
+audio.addEventListener('playing', () => { errorRun = 0; if (!audio.paused) wantPlaying = true; updatePlayState(); });
 audio.addEventListener('play', updatePlayState);
 audio.addEventListener('pause', () => { updatePlayState(); saveSession(); });
 audio.addEventListener('ended', () => next(true));
-audio.addEventListener('error', () => { if (!audio.src || !cur()) return; if (isRadio(cur())) { toast(T('station_unavailable')); updatePlayState(); return; } toast(T('couldnt_play', { x: cur().title })); skipAfterError(); });
+audio.addEventListener('error', () => { if (!audio.src || !cur()) return; if (isRadio(cur())) { wantPlaying = false; toast(T('station_unavailable')); updatePlayState(); return; } toast(T('couldnt_play', { x: cur().title })); skipAfterError(); });
 let lastSave = 0;
 audio.addEventListener('timeupdate', () => {
   updateTime(); syncLyrics();
@@ -1475,7 +1478,13 @@ audio.addEventListener('timeupdate', () => {
 /* Session restore (queue survives closing the app) */
 function saveSession() { store.set('session', { queue: S.queue.slice(0, 300).map(slim), qi: S.qi, time: audio.currentTime || 0, from: S.from }); }
 window.addEventListener('pagehide', saveSession);
-document.addEventListener('visibilitychange', () => { if (document.hidden) saveSession(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return saveSession();
+  // Back in Tempo: if another app (Telegram, Bigo, a call...) stopped the music, carry on
+  if (wantPlaying && audio.paused && cur() && audio.src) {
+    if (isRadio(cur())) loadTrack(true); else audio.play().catch(() => {});
+  }
+});
 function restoreSession() {
   const s = store.get('session', null);
   if (!s || !Array.isArray(s.queue) || !s.queue[s.qi]) return;
@@ -1495,7 +1504,7 @@ function setMediaSession(t) {
 }
 if ('mediaSession' in navigator) {
   const ms = navigator.mediaSession, h = (a, f) => { try { ms.setActionHandler(a, f); } catch {} };
-  h('play', () => { if (audio.paused && isRadio(cur())) loadTrack(true); else audio.play(); }); h('pause', () => audio.pause());
+  h('play', () => { wantPlaying = true; if (audio.paused && isRadio(cur())) loadTrack(true); else audio.play(); }); h('pause', () => { wantPlaying = false; audio.pause(); });
   h('previoustrack', prev); h('nexttrack', () => next());
   h('seekto', d => { if (d.seekTime != null) audio.currentTime = d.seekTime; });
   h('seekbackward', d => { audio.currentTime = Math.max(0, audio.currentTime - (d.seekOffset || 10)); });
